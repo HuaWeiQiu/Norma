@@ -188,4 +188,7 @@ type CompletionRequest struct {
 	// spends tokens on reasoning and never replays thinking blocks (which
 	// Anthropic rejects when thinking is off).
 	Thinking string
+	// PromptCacheKey optionally pins OpenAI's prompt_cache_key for THIS request,
+	// overriding Config.PromptCacheKey. Ignored by Anthropic.
+	PromptCacheKey string
 }

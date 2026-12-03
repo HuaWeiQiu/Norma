@@ -124,6 +124,12 @@ type Config struct {
 	// Ignored by the Anthropic and Responses formats, which name the field
 	// themselves ("max_tokens" / "max_output_tokens").
 	MaxTokensField string
+	// PromptCacheKey optionally sets OpenAI's top-level prompt_cache_key field
+	// for FormatOpenAI. When unset, prompt_cache_key is only auto-emitted on
+	// official api.openai.com hosts (never on OpenAI-compatible relays such as
+	// NewAPI/Sub2API that may forward to non-OpenAI upstreams and reject unknown
+	// fields).
+	PromptCacheKey string
 
 	limiter *rateLimiter // built from RateLimit by NewProvider; shared via the provider
 }

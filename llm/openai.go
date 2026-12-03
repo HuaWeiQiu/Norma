@@ -2,11 +2,13 @@ package llm
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"iter"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -76,6 +78,7 @@ type oaReq struct {
 	Stop                []string      `json:"stop,omitempty"`
 	Thinking            *oaThinking   `json:"thinking,omitempty"`
 	ReasoningEffort     string        `json:"reasoning_effort,omitempty"`
+	PromptCacheKey      string        `json:"prompt_cache_key,omitempty"`
 	Stream              bool          `json:"stream"`
 	StreamOptions       *oaStreamOpts `json:"stream_options,omitempty"`
 }
@@ -245,6 +248,63 @@ func flattenText(blocks []ContentBlock) string {
 	return s.String()
 }
 
+// buildOpenAISystem joins req.System while keeping the static prefix before
+// DynamicBoundary byte-stable regardless of how trailing dynamic segments vary.
+func buildOpenAISystem(req CompletionRequest) (full, staticPrefix string) {
+	if len(req.System) == 0 {
+		return "", ""
+	}
+	b := req.DynamicBoundary
+	if b <= 0 {
+		return joinSystem(req.System), ""
+	}
+	if b >= len(req.System) {
+		staticPrefix = joinSystem(req.System)
+		return staticPrefix, staticPrefix
+	}
+	staticPrefix = joinSystem(req.System[:b])
+	dynamicSuffix := joinSystem(req.System[b:])
+	switch {
+	case staticPrefix == "":
+		return dynamicSuffix, ""
+	case dynamicSuffix == "":
+		return staticPrefix, staticPrefix
+	default:
+		return staticPrefix + "\n\n" + dynamicSuffix, staticPrefix
+	}
+}
+
+// isOfficialOpenAIHost reports whether baseURL points to OpenAI's official API
+// host (api.openai.com). Relays (NewAPI/Sub2API/etc.) return false so we never
+// send OpenAI-only optional fields like prompt_cache_key unprompted.
+func isOfficialOpenAIHost(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "api.openai.com")
+}
+
+// resolveOpenAIPromptCacheKey selects prompt_cache_key safely:
+//   - Explicit req.PromptCacheKey or cfg.PromptCacheKey is always honored.
+//   - On official api.openai.com hosts, a deterministic key is derived from the
+//     model + static system prefix when DynamicBoundary > 0.
+//   - On third-party/relay hosts with no explicit key, "" is returned so the
+//     field is omitted from JSON and never breaks strict OpenAI-compatible relays.
+func resolveOpenAIPromptCacheKey(cfg Config, req CompletionRequest, staticPrefix string) string {
+	if k := strings.TrimSpace(req.PromptCacheKey); k != "" {
+		return k
+	}
+	if k := strings.TrimSpace(cfg.PromptCacheKey); k != "" {
+		return k
+	}
+	if !isOfficialOpenAIHost(cfg.BaseURL) || staticPrefix == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(cfg.Model + "\x00" + staticPrefix))
+	return fmt.Sprintf("norma-%x", sum[:12])
+}
+
 func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
 	// A non-empty per-request override (req.Thinking) wins over Config.ThinkingType.
 	thinkingType := p.cfg.ThinkingType
@@ -256,15 +316,17 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	// same providers that then demand reasoning_content be echoed back.
 	thinking := thinkingType != "" || p.cfg.ReasoningEffort != ""
 
-	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
+	systemText, staticPrefix := buildOpenAISystem(req)
+	msgs := toOpenAIMessages(systemText, req.Messages)
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
 
 	body := oaReq{
-		Model:       p.cfg.Model,
-		Messages:    msgs,
-		Temperature: req.Temperature,
-		Stop:        req.Stop,
-		Stream:      stream,
+		Model:          p.cfg.Model,
+		Messages:       msgs,
+		Temperature:    req.Temperature,
+		Stop:           req.Stop,
+		PromptCacheKey: resolveOpenAIPromptCacheKey(p.cfg, req, staticPrefix),
+		Stream:         stream,
 	}
 	// The output cap goes into exactly one key. Reasoning models accept only
 	// "max_completion_tokens"; everything else still takes "max_tokens", which

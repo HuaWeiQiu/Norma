@@ -9,6 +9,12 @@ import (
 	"net/http"
 )
 
+const maxAnthropicCacheBreakpoints = 4
+
+func ephemeralCacheControl() map[string]any {
+	return map[string]any{"type": "ephemeral"}
+}
+
 type anthropicProvider struct{ cfg Config }
 
 type anthropicSystemBlock struct {
@@ -17,10 +23,29 @@ type anthropicSystemBlock struct {
 	CacheControl map[string]any `json:"cache_control,omitempty"`
 }
 
+type anthropicMessage struct {
+	Role    Role                    `json:"role"`
+	Content []anthropicContentBlock `json:"content"`
+}
+
+type anthropicContentBlock struct {
+	Type         BlockType       `json:"type"`
+	Text         string          `json:"text,omitempty"`
+	Thinking     string          `json:"thinking,omitempty"`
+	Signature    string          `json:"signature,omitempty"`
+	ID           string          `json:"id,omitempty"`
+	Name         string          `json:"name,omitempty"`
+	Input        json.RawMessage `json:"input,omitempty"`
+	ToolUseID    string          `json:"tool_use_id,omitempty"`
+	Content      []ContentBlock  `json:"content,omitempty"`
+	IsError      bool            `json:"is_error,omitempty"`
+	CacheControl map[string]any  `json:"cache_control,omitempty"`
+}
+
 type anthropicReq struct {
 	Model         string                 `json:"model"`
 	System        []anthropicSystemBlock `json:"system,omitempty"`
-	Messages      []Message              `json:"messages"`
+	Messages      []anthropicMessage     `json:"messages"`
 	Tools         []anthropicTool        `json:"tools,omitempty"`
 	MaxTokens     int                    `json:"max_tokens"`
 	Temperature   *float64               `json:"temperature,omitempty"`
@@ -44,9 +69,10 @@ type anthropicOutputConfig struct {
 }
 
 type anthropicTool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	InputSchema map[string]any `json:"input_schema"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description"`
+	InputSchema  map[string]any `json:"input_schema"`
+	CacheControl map[string]any `json:"cache_control,omitempty"`
 }
 
 func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
@@ -63,9 +89,10 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 		thinkingType = req.Thinking
 	}
 	thinkingEnabled := thinkingType == "enabled" || thinkingType == "adaptive"
+	normalized := mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled))
 	body := anthropicReq{
 		Model:         p.cfg.Model,
-		Messages:      mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)),
+		Messages:      toAnthropicMessages(normalized),
 		MaxTokens:     maxTok,
 		Temperature:   req.Temperature,
 		StopSequences: req.Stop,
@@ -75,6 +102,7 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	for _, t := range req.Tools {
 		body.Tools = append(body.Tools, anthropicTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 	}
+	applyAnthropicCacheBreakpoints(&body)
 	if thinkingType != "" {
 		body.Thinking = &anthropicThinking{Type: thinkingType}
 	}
@@ -82,6 +110,93 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 		body.OutputConfig = &anthropicOutputConfig{Effort: p.cfg.ReasoningEffort}
 	}
 	return json.Marshal(body)
+}
+
+// toAnthropicMessages converts normalized Messages into fresh wire structs so
+// cache_control annotations never mutate caller-owned Message/ContentBlock slices.
+// Any untyped text-only block is promoted cleanly to a standard text block.
+func toAnthropicMessages(msgs []Message) []anthropicMessage {
+	out := make([]anthropicMessage, 0, len(msgs))
+	for _, m := range msgs {
+		blocks := make([]anthropicContentBlock, 0, len(m.Content))
+		for _, b := range m.Content {
+			typ := b.Type
+			if typ == "" && b.Text != "" {
+				typ = BlockText
+			}
+			blocks = append(blocks, anthropicContentBlock{
+				Type:      typ,
+				Text:      b.Text,
+				Thinking:  b.Thinking,
+				Signature: b.Signature,
+				ID:        b.ID,
+				Name:      b.Name,
+				Input:     b.Input,
+				ToolUseID: b.ToolUseID,
+				Content:   b.Content,
+				IsError:   b.IsError,
+			})
+		}
+		out = append(out, anthropicMessage{Role: m.Role, Content: blocks})
+	}
+	return out
+}
+
+// isAnthropicCacheableBlock reports whether Anthropic accepts cache_control on b.
+// Thinking blocks and empty text blocks cannot carry cache_control.
+func isAnthropicCacheableBlock(b anthropicContentBlock) bool {
+	switch b.Type {
+	case BlockThinking:
+		return false
+	case BlockText:
+		return b.Text != ""
+	default:
+		return b.Type != ""
+	}
+}
+
+// applyAnthropicCacheBreakpoints adds multi-turn ephemeral cache breakpoints on:
+//  1. The last tool definition when len(body.Tools) > 0, and
+//  2. The last cacheable content block of the trailing message in body.Messages.
+//
+// Total cache_control blocks across system + tools + messages are strictly
+// bounded to maxAnthropicCacheBreakpoints (4), Anthropic's hard API limit.
+func applyAnthropicCacheBreakpoints(body *anthropicReq) {
+	if body == nil {
+		return
+	}
+	used := 0
+	for i := range body.System {
+		if len(body.System[i].CacheControl) > 0 {
+			if used >= maxAnthropicCacheBreakpoints {
+				body.System[i].CacheControl = nil
+				continue
+			}
+			used++
+		}
+	}
+	if len(body.Tools) > 0 && used < maxAnthropicCacheBreakpoints {
+		last := len(body.Tools) - 1
+		if len(body.Tools[last].CacheControl) == 0 {
+			body.Tools[last].CacheControl = ephemeralCacheControl()
+			used++
+		}
+	}
+	if len(body.Messages) > 0 && used < maxAnthropicCacheBreakpoints {
+		for i := len(body.Messages) - 1; i >= 0; i-- {
+			blocks := body.Messages[i].Content
+			for j := len(blocks) - 1; j >= 0; j-- {
+				if !isAnthropicCacheableBlock(blocks[j]) {
+					continue
+				}
+				if len(blocks[j].CacheControl) == 0 {
+					blocks[j].CacheControl = ephemeralCacheControl()
+					used++
+				}
+				return
+			}
+		}
+	}
 }
 
 // buildAnthropicSystem splits the system prompt at DynamicBoundary, placing a
@@ -93,17 +208,29 @@ func buildAnthropicSystem(req CompletionRequest) []anthropicSystemBlock {
 	b := req.DynamicBoundary
 	if b <= 0 {
 		// No boundary set → no cache breakpoint.
-		return []anthropicSystemBlock{{Type: "text", Text: joinSystem(req.System)}}
+		if joined := joinSystem(req.System); joined != "" {
+			return []anthropicSystemBlock{{Type: "text", Text: joined}}
+		}
+		return nil
 	}
 	if b >= len(req.System) {
 		// Boundary at/after the end → the whole system prompt is static; cache it
 		// all in one block (an all-static prompt should still be cacheable).
-		return []anthropicSystemBlock{{Type: "text", Text: joinSystem(req.System), CacheControl: map[string]any{"type": "ephemeral"}}}
+		if joined := joinSystem(req.System); joined != "" {
+			return []anthropicSystemBlock{{Type: "text", Text: joined, CacheControl: ephemeralCacheControl()}}
+		}
+		return nil
 	}
-	return []anthropicSystemBlock{
-		{Type: "text", Text: joinSystem(req.System[:b]), CacheControl: map[string]any{"type": "ephemeral"}},
-		{Type: "text", Text: joinSystem(req.System[b:])},
+	staticText := joinSystem(req.System[:b])
+	dynText := joinSystem(req.System[b:])
+	var blocks []anthropicSystemBlock
+	if staticText != "" {
+		blocks = append(blocks, anthropicSystemBlock{Type: "text", Text: staticText, CacheControl: ephemeralCacheControl()})
 	}
+	if dynText != "" {
+		blocks = append(blocks, anthropicSystemBlock{Type: "text", Text: dynText})
+	}
+	return blocks
 }
 
 func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) iter.Seq2[StreamEvent, error] {
