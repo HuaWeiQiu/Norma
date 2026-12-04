@@ -56,9 +56,9 @@ func runMultiEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Re
 		return Errorf("Error: no edits provided"), nil
 	}
 	path := resolvePath(tc, in.FilePath)
-	data, err := os.ReadFile(path)
+	data, err := readBoundedTextFile(path, in.FilePath, DefaultMaxEditBytes)
 	if err != nil {
-		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+		return Errorf(err.Error()), nil
 	}
 	content := string(data)
 	total := 0

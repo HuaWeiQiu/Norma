@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -34,7 +35,7 @@ func NewRead() CoreTool {
 
 const maxLineLen = 2000
 
-func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runRead(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
 	var in struct {
 		FilePath string `json:"file_path"`
 		Offset   int    `json:"offset"`
@@ -44,46 +45,75 @@ func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		return Result{}, err
 	}
 	path := resolvePath(tc, in.FilePath)
-	info, err := os.Stat(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
 	if info.IsDir() {
 		return Errorf(fmt.Sprintf("Error: %s is a directory, not a file. Use LS or Glob to list its contents.", in.FilePath)), nil
 	}
-	data, err := os.ReadFile(path)
+	if info.Size() == 0 {
+		return Text("(file is empty)"), nil
+	}
+	bin, err := sniffBinaryFile(f)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
-	if isBinary(data) {
-		return Text(fmt.Sprintf("[binary file %s not shown — %d bytes]", in.FilePath, len(data))), nil
+	if bin {
+		return Text(fmt.Sprintf("[binary file %s not shown — %d bytes]", in.FilePath, info.Size())), nil
 	}
-	lines := strings.Split(string(data), "\n")
+
 	start := 0
 	if in.Offset > 0 {
 		start = in.Offset - 1
-	}
-	if start > len(lines) {
-		start = len(lines)
 	}
 	limit := in.Limit
 	if limit <= 0 {
 		limit = 2000
 	}
 	end := start + limit
-	if end > len(lines) {
-		end = len(lines)
-	}
+	// Stop reading from disk once we already exceed the Read output budget by
+	// a small margin so readCapture still cuts cleanly at a line boundary.
+	stopAtBytes := maxOut(tc) + readOutputBonus + 4096
+
+	br := bufio.NewReaderSize(f, 64*1024)
 	var b strings.Builder
-	for i := start; i < end; i++ {
-		line := lines[i]
-		if len(line) > maxLineLen {
-			line = line[:maxLineLen] + "… [line truncated]"
+	anyLine := false
+	for lineIdx := 0; lineIdx < end; lineIdx++ {
+		if ctx != nil && lineIdx&255 == 0 && ctx.Err() != nil {
+			return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, ctx.Err())), nil
 		}
-		fmt.Fprintf(&b, "%6d\t%s\n", i+1, line)
+		keep := 0
+		if lineIdx >= start {
+			keep = maxLineLen
+		}
+		ln, truncated, _, eof, rerr := readLineBounded(br, keep)
+		if rerr != nil {
+			return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, rerr)), nil
+		}
+		if eof {
+			break
+		}
+		anyLine = true
+		if lineIdx < start {
+			continue
+		}
+		if truncated {
+			ln += "… [line truncated]"
+		}
+		fmt.Fprintf(&b, "%6d\t%s\n", lineIdx+1, ln)
+		if b.Len() > stopAtBytes {
+			break
+		}
 	}
 	if b.Len() == 0 {
-		if len(data) == 0 {
+		if !anyLine {
 			return Text("(file is empty)"), nil
 		}
 		return Text("(no lines in the requested range)"), nil
@@ -225,9 +255,9 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		return Errorf("Error: old_string and new_string are identical"), nil
 	}
 	path := resolvePath(tc, in.FilePath)
-	data, err := os.ReadFile(path)
+	data, err := readBoundedTextFile(path, in.FilePath, DefaultMaxEditBytes)
 	if err != nil {
-		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+		return Errorf(err.Error()), nil
 	}
 	content := string(data)
 	count := strings.Count(content, in.OldString)

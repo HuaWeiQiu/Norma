@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -100,10 +101,17 @@ type ripgrepReq struct {
 }
 
 // runWithRipgrep runs the query through the rg binary and formats the result.
-// Returns ok=false when rg failed for a real reason (not "no matches"), so the
-// caller falls back to the Go implementation.
-func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
-	args := []string{"--color", "never"}
+// Returns ok=false ONLY when rg could not run or rejected syntax, so the caller
+// falls back to the bounded Go implementation. Partial I/O errors (rg exit 2,
+// e.g. unreadable files or broken symlinks) preserve rg's matches instead of
+// falling back and re-scanning huge trees.
+func runWithRipgrep(ctx context.Context, rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
+	maxBytes := grepMaxFileBytes()
+	args := []string{
+		"--color", "never",
+		"--no-mmap",
+		"--max-filesize", strconv.FormatInt(maxBytes, 10),
+	}
 	if r.ignoreCase {
 		args = append(args, "-i")
 	}
@@ -145,18 +153,58 @@ func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
 	// `-e pattern --` keeps a pattern/path starting with '-' from being read as a flag.
 	args = append(args, "-e", r.pattern, "--", target)
 
-	cmd := exec.Command(rg, args...)
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() == 1 {
-			return Text("No matches found"), true // rg exit 1 = no matches
-		}
-		return Result{}, false // real failure → Go fallback
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	trimmed := strings.TrimRight(string(out), "\n")
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		ctx, cancel = context.WithTimeout(ctx, DefaultRipgrepTimeout)
+		defer cancel()
+	}
+
+	cmd := exec.CommandContext(ctx, rg, args...)
+	cmd.Dir = dir
+	stdout := &cappedBuffer{limit: DefaultRipgrepMaxOutputBytes}
+	stderr := &cappedBuffer{limit: 8192}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+
+	partialIOErr := false
+	if err != nil {
+		if ctx.Err() != nil {
+			outStr := strings.TrimRight(stdout.String(), "\n")
+			if outStr == "" {
+				return Errorf(fmt.Sprintf("Error: Grep cancelled/timed out (%v) searching %s — narrow path or glob.", ctx.Err(), r.root)), true
+			}
+			partialIOErr = true
+		} else {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				switch ee.ExitCode() {
+				case 1:
+					return Text("No matches found"), true // rg exit 1 = no matches
+				case 2:
+					errText := stderr.String()
+					if strings.TrimSpace(stdout.String()) != "" || looksLikeRipgrepIOError(errText) {
+						partialIOErr = true
+					} else {
+						return Result{}, false
+					}
+				default:
+					return Result{}, false
+				}
+			} else {
+				return Result{}, false // binary failed to start → Go fallback
+			}
+		}
+	}
+
+	trimmed := strings.TrimRight(stdout.String(), "\n")
 	if trimmed == "" {
+		if partialIOErr {
+			return Text("No matches found (some paths were unreadable or skipped)"), true
+		}
 		return Text("No matches found"), true
 	}
 	lines := strings.Split(trimmed, "\n")
@@ -172,5 +220,33 @@ func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
 	if more > 0 {
 		res += fmt.Sprintf("... [%d more result(s) — page with offset=%d, or head_limit=0 for all] ...\n", more, r.offset+len(kept))
 	}
+	if stdout.truncated {
+		res += fmt.Sprintf("... [ripgrep output capped at %d bytes; narrow path/glob for complete results] ...\n", DefaultRipgrepMaxOutputBytes)
+	}
+	if partialIOErr {
+		if ctx.Err() != nil {
+			res += fmt.Sprintf("... [search stopped early: %v; partial matches shown] ...\n", ctx.Err())
+		} else {
+			res += "... [note: some paths were unreadable and skipped by ripgrep (exit 2)] ...\n"
+		}
+	}
 	return Text(Capture(tc, res)), true
+}
+
+func looksLikeRipgrepIOError(stderr string) bool {
+	low := strings.ToLower(stderr)
+	for _, marker := range []string{
+		"permission denied",
+		"os error",
+		"no such file",
+		"too many open files",
+		"i/o error",
+		"is a directory",
+		"broken pipe",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
 }

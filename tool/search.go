@@ -1,9 +1,11 @@
 package tool
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -166,7 +168,7 @@ func NewGrep() CoreTool {
 	})
 }
 
-func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
 	var in struct {
 		Pattern    string `json:"pattern"`
 		Path       string `json:"path"`
@@ -221,9 +223,18 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		showLines = *in.LineNums
 	}
 
-	// Prefer the ripgrep binary when available; fall back to the Go walk below.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		ctx, cancel = context.WithTimeout(ctx, DefaultRipgrepTimeout)
+		defer cancel()
+	}
+
+	// Prefer the ripgrep binary when available; fall back to the bounded Go walk below.
 	if rg := RipgrepPath(); rg != "" {
-		if res, ok := runWithRipgrep(rg, ripgrepReq{
+		if res, ok := runWithRipgrep(ctx, rg, ripgrepReq{
 			pattern: in.Pattern, glob: in.Glob, typ: in.Type, mode: mode,
 			ignoreCase: in.IgnoreCase, multiline: in.Multiline, showLines: showLines,
 			before: before, after: after, root: root, headLimit: in.HeadLimit, offset: in.Offset,
@@ -233,9 +244,10 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	}
 
 	typeGlobs := rgTypeGlobs(in.Type)
+	maxBytes := grepMaxFileBytes()
 	var results []grepHit
 	scan := func(p, base string) {
-		fh := scanFile(p, base, re, mode, showLines, in.Multiline, before, after)
+		fh := scanFile(ctx, p, base, re, mode, showLines, in.Multiline, before, after, maxBytes)
 		if fh != nil {
 			results = append(results, *fh)
 		}
@@ -244,8 +256,13 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if statErr != nil {
 		return Errorf(fmt.Sprintf("Error: %v", statErr)), nil
 	}
+	stoppedErr := error(nil)
 	if info.IsDir() {
 		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				stoppedErr = ctx.Err()
+				return fs.SkipAll
+			}
 			if err != nil {
 				return nil
 			}
@@ -269,8 +286,14 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		})
 	} else {
 		scan(root, filepath.Dir(root))
+		if ctx.Err() != nil {
+			stoppedErr = ctx.Err()
+		}
 	}
 	if len(results) == 0 {
+		if stoppedErr != nil {
+			return Errorf(fmt.Sprintf("Error: Grep cancelled/timed out (%v) searching %s — narrow path or glob.", stoppedErr, root)), nil
+		}
 		return Text("No matches found"), nil
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].path < results[j].path })
@@ -379,49 +402,60 @@ type grepHit struct {
 	count int
 }
 
-func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, multiline bool, before, after int) *grepHit {
-	data, err := os.ReadFile(path)
-	if err != nil || isBinary(data) {
+func scanFile(ctx context.Context, path, base string, re *regexp.Regexp, mode string, showLines, multiline bool, before, after int, maxBytes int64) *grepHit {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxBytes {
+		return nil
+	}
+	bin, err := sniffBinaryFile(f)
+	if err != nil || bin {
 		return nil
 	}
 	rel := path
 	if r, e := filepath.Rel(base, path); e == nil {
 		rel = r
 	}
+
+	if !multiline {
+		return scanFileStreaming(ctx, f, rel, re, mode, showLines, before, after)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err != nil || len(data) == 0 {
+		return nil
+	}
 	lines := strings.Split(string(data), "\n")
 	if n := len(lines); n > 0 && lines[n-1] == "" {
 		lines = lines[:n-1] // drop the empty element from a trailing newline
 	}
 
+	// Match against the bounded file; a line "matches" if it overlaps any match span.
+	lineStart := make([]int, len(lines))
+	off := 0
+	for i, ln := range lines {
+		lineStart[i] = off
+		off += len(ln) + 1 // + newline
+	}
+	hit := make([]bool, len(lines))
+	for _, loc := range re.FindAllIndex(data, -1) {
+		s, e := loc[0], loc[1]
+		for i := range lines {
+			ls, le := lineStart[i], lineStart[i]+len(lines[i])
+			if s <= le && e > ls {
+				hit[i] = true
+			}
+		}
+	}
 	var matches []int
-	if multiline {
-		// Match against the whole file; a line "matches" if it overlaps any match span.
-		lineStart := make([]int, len(lines))
-		off := 0
-		for i, ln := range lines {
-			lineStart[i] = off
-			off += len(ln) + 1 // + newline
-		}
-		hit := make([]bool, len(lines))
-		for _, loc := range re.FindAllIndex(data, -1) {
-			s, e := loc[0], loc[1]
-			for i := range lines {
-				ls, le := lineStart[i], lineStart[i]+len(lines[i])
-				if s <= le && e > ls {
-					hit[i] = true
-				}
-			}
-		}
-		for i, h := range hit {
-			if h {
-				matches = append(matches, i)
-			}
-		}
-	} else {
-		for i, ln := range lines {
-			if re.MatchString(ln) {
-				matches = append(matches, i)
-			}
+	for i, h := range hit {
+		if h {
+			matches = append(matches, i)
 		}
 	}
 	if len(matches) == 0 {
@@ -431,12 +465,120 @@ func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, mult
 	if mode != "content" {
 		return res
 	}
+	return formatGrepContent(rel, lines, matches, showLines, before, after)
+}
 
+func scanFileStreaming(ctx context.Context, f *os.File, rel string, re *regexp.Regexp, mode string, showLines bool, before, after int) *grepHit {
+	br := bufio.NewReaderSize(f, 64*1024)
+	if mode == "files_with_matches" {
+		for idx := 0; ; idx++ {
+			if ctx != nil && idx&255 == 0 && ctx.Err() != nil {
+				return nil
+			}
+			ln, _, _, eof, err := readLineBounded(br, maxGrepLineBytes)
+			if err != nil || eof {
+				return nil
+			}
+			if re.MatchString(ln) {
+				return &grepHit{path: rel, count: 1}
+			}
+		}
+	}
+	if mode == "count" {
+		cnt := 0
+		for idx := 0; ; idx++ {
+			if ctx != nil && idx&255 == 0 && ctx.Err() != nil {
+				break
+			}
+			ln, _, _, eof, err := readLineBounded(br, maxGrepLineBytes)
+			if err != nil || eof {
+				break
+			}
+			if re.MatchString(ln) {
+				cnt++
+			}
+		}
+		if cnt == 0 {
+			return nil
+		}
+		return &grepHit{path: rel, count: cnt}
+	}
+
+	// content mode: stream line-by-line keeping only a ring buffer of `before`
+	// lines and emitting matched lines + `after` context lines on the fly.
+	type numberedLine struct {
+		idx  int
+		text string
+	}
+	var ring []numberedLine
+	if before > 0 {
+		ring = make([]numberedLine, 0, before)
+	}
+	res := &grepHit{path: rel}
+	hasContext := before > 0 || after > 0
+	lastEmitted := -2
+	afterRemaining := 0
+	emit := func(idx int, text string, isMatch bool) {
+		if idx <= lastEmitted {
+			return
+		}
+		if hasContext && lastEmitted >= 0 && idx != lastEmitted+1 {
+			res.lines = append(res.lines, "--")
+		}
+		sep := "-"
+		if isMatch {
+			sep = ":"
+		}
+		if showLines {
+			res.lines = append(res.lines, fmt.Sprintf("%s%s%d%s%s", rel, sep, idx+1, sep, text))
+		} else {
+			res.lines = append(res.lines, fmt.Sprintf("%s%s%s", rel, sep, text))
+		}
+		lastEmitted = idx
+	}
+
+	for idx := 0; ; idx++ {
+		if ctx != nil && idx&255 == 0 && ctx.Err() != nil {
+			break
+		}
+		ln, _, _, eof, err := readLineBounded(br, maxGrepLineBytes)
+		if err != nil || eof {
+			break
+		}
+		if re.MatchString(ln) {
+			res.count++
+			for _, prev := range ring {
+				emit(prev.idx, prev.text, false)
+			}
+			ring = ring[:0]
+			emit(idx, ln, true)
+			afterRemaining = after
+			continue
+		}
+		if afterRemaining > 0 {
+			emit(idx, ln, false)
+			afterRemaining--
+		} else if before > 0 {
+			if len(ring) == before {
+				copy(ring, ring[1:])
+				ring[before-1] = numberedLine{idx: idx, text: ln}
+			} else {
+				ring = append(ring, numberedLine{idx: idx, text: ln})
+			}
+		}
+	}
+	if res.count == 0 {
+		return nil
+	}
+	return res
+}
+
+func formatGrepContent(rel string, lines []string, matches []int, showLines bool, before, after int) *grepHit {
+	res := &grepHit{path: rel, count: len(matches)}
 	isMatch := make(map[int]bool, len(matches))
 	for _, m := range matches {
 		isMatch[m] = true
 	}
-	// Collect the set of line indices to print (matches plus context), in order.
 	var order []int
 	seen := map[int]bool{}
 	for _, m := range matches {
@@ -460,11 +602,11 @@ func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, mult
 	prev := -2
 	for _, j := range order {
 		if hasContext && prev >= 0 && j != prev+1 {
-			res.lines = append(res.lines, "--") // separate non-contiguous groups
+			res.lines = append(res.lines, "--")
 		}
-		sep := "-" // context line
+		sep := "-"
 		if isMatch[j] {
-			sep = ":" // matching line
+			sep = ":"
 		}
 		if showLines {
 			res.lines = append(res.lines, fmt.Sprintf("%s%s%d%s%s", rel, sep, j+1, sep, lines[j]))
